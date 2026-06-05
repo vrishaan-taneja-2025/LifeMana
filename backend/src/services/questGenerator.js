@@ -211,21 +211,45 @@ function detailForGoal(goal, currentSituation = []) {
   };
 }
 
-async function askOllama(input) {
+async function askGemini(prompt) {
+  const apiKey = process.env.GEMINI_API_KEY;
+  const model = process.env.GEMINI_MODEL || "text-bison-001";
+  if (!apiKey) return null;
+
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta2/models/${model}:generateText?key=${encodeURIComponent(apiKey)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        prompt: { text: prompt },
+        temperature: 0.8,
+        maxOutputTokens: 1024
+      }),
+      signal: AbortSignal.timeout(12000)
+    }
+  );
+
+  if (!response.ok) return null;
+  const data = await response.json();
+  return data?.candidates?.[0]?.output || null;
+}
+
+async function askOllama(prompt) {
   const baseUrl = process.env.OLLAMA_BASE_URL || "http://localhost:11434";
   const model = process.env.OLLAMA_MODEL || "llama3.1";
-  if (process.env.OLLAMA_ENABLED !== "true") return null;
   const factionContext = FACTION_LIBRARY.map(({ name, focus, class: className, subclass }) => ({ name, focus, class: className, subclass }));
-  const challenge = challengeContext(input.challengeLevel);
-
-  const response = await fetch(`${baseUrl}/api/generate`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model,
-      stream: false,
-      format: "json",
-      prompt: `Create a Life RPG plan as strict JSON. Use this schema:
+  const challenge = challengeContext(prompt.challengeLevel);
+  const request = async () => {
+    if (process.env.OLLAMA_ENABLED !== "true") return null;
+    const response = await fetch(`${baseUrl}/api/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model,
+        stream: false,
+        format: "json",
+        prompt: `Create a Life RPG plan as strict JSON. Use this schema:
 {
   "class": "string",
   "subclass": "string",
@@ -239,21 +263,54 @@ async function askOllama(input) {
 Make quests concrete, small, and directly tied to the matching goalKey. Avoid generic "work on goal" wording. Every quest must include a measurable proof of completion.
 Use only these faction contexts when assigning factions: ${JSON.stringify(factionContext)}
 Challenge calibration: ${challenge.label} (${challenge.standard}). ${challenge.instruction}
-Input: ${JSON.stringify(input)}`
-    }),
-    signal: AbortSignal.timeout(8000)
-  });
+Input: ${JSON.stringify(prompt)}`
+      }),
+      signal: AbortSignal.timeout(8000)
+    });
 
-  if (!response.ok) return null;
-  const data = await response.json();
-  const parsed = JSON.parse(data.response);
-  return parsed && typeof parsed === "object" ? parsed : null;
+    if (!response.ok) return null;
+    const data = await response.json();
+    return data.response;
+  };
+
+  const raw = await request().catch(() => null);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  const geminiRaw = await askGemini(`Create a Life RPG plan as strict JSON. Use this schema:
+{
+  "class": "string",
+  "subclass": "string",
+  "faction": "string",
+  "storyArcs": [{"title":"string","goalKey":"kebab-case","faction":"string","description":"string"}],
+  "dailyQuests": [{"title":"string","description":"string","type":"daily","difficulty":"easy|medium|hard","skill":"Programming|Academics|Fitness|Communication|Discipline|Leadership","goalKey":"kebab-case","faction":"string"}],
+  "weeklyQuests": [{"title":"string","description":"string","type":"weekly","difficulty":"medium|hard","skill":"Programming|Academics|Fitness|Communication|Discipline|Leadership","goalKey":"kebab-case","faction":"string"}],
+  "epicQuests": [{"title":"string","description":"string","type":"epic","difficulty":"epic","skill":"Programming|Academics|Fitness|Communication|Discipline|Leadership","goalKey":"kebab-case","faction":"string"}],
+  "boss": {"name":"string","description":"string","maxHp":100,"currentHp":100,"xpReward":300}
+}
+Make quests concrete, small, and directly tied to the matching goalKey. Avoid generic "work on goal" wording. Every quest must include a measurable proof of completion.
+Use only these faction contexts when assigning factions: ${JSON.stringify(factionContext)}
+Challenge calibration: ${challenge.label} (${challenge.standard}). ${challenge.instruction}
+Input: ${JSON.stringify(prompt)}`);
+
+  if (!geminiRaw) return null;
+  try {
+    const parsed = JSON.parse(geminiRaw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 async function askOllamaForQuestDraft(input) {
   const baseUrl = process.env.OLLAMA_BASE_URL || "http://localhost:11434";
   const model = process.env.OLLAMA_MODEL || "llama3.1";
-  if (process.env.OLLAMA_ENABLED !== "true") return null;
   const factionContext = FACTION_LIBRARY.map(({ name, focus, class: className, subclass }) => ({ name, focus, class: className, subclass }));
   const challenge = challengeContext(input.challengeLevel);
   const existingQuestSummary = (input.existingQuests || [])
@@ -264,14 +321,7 @@ async function askOllamaForQuestDraft(input) {
     ? `Avoid repeating these existing quests:\n${existingQuestSummary}\n\n`
     : "";
 
-  const response = await fetch(`${baseUrl}/api/generate`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model,
-      stream: false,
-      format: "json",
-      prompt: `Create one Life RPG quest draft as strict JSON:
+  const bodyPrompt = `Create one Life RPG quest draft as strict JSON:
 {
   "title":"specific, punchy title",
   "description":"concrete task with measurable proof of completion",
@@ -285,15 +335,46 @@ ${existingQuestsPrompt}Important guidance for the model: avoid repeating the sam
 
 Use only these faction contexts: ${JSON.stringify(factionContext)}
 Challenge calibration: ${challenge.label} (${challenge.standard}). ${challenge.instruction}
-Input: ${JSON.stringify(input)}`
-    }),
-    signal: AbortSignal.timeout(8000)
-  });
+Input: ${JSON.stringify(input)}`;
 
-  if (!response.ok) return null;
-  const data = await response.json();
-  const parsed = JSON.parse(data.response);
-  return parsed && typeof parsed === "object" ? parsed : null;
+  const request = async () => {
+    if (process.env.OLLAMA_ENABLED !== "true") return null;
+    const response = await fetch(`${baseUrl}/api/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model,
+        stream: false,
+        format: "json",
+        prompt: bodyPrompt
+      }),
+      signal: AbortSignal.timeout(8000)
+    });
+
+    if (!response.ok) return null;
+    const data = await response.json();
+    return data.response;
+  };
+
+  const raw = await request().catch(() => null);
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+
+  const geminiRaw = await askGemini(bodyPrompt);
+  if (!geminiRaw) return null;
+
+  try {
+    const parsed = JSON.parse(geminiRaw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
 }
 
 function fallbackQuestDraft(input) {
@@ -573,18 +654,9 @@ function inferOutcome(entry) {
 async function askOllamaForLifeUpdate(input) {
   const baseUrl = process.env.OLLAMA_BASE_URL || "http://localhost:11434";
   const model = process.env.OLLAMA_MODEL || "llama3.1";
-  if (process.env.OLLAMA_ENABLED !== "true") return null;
   const factionContext = FACTION_LIBRARY.map(({ name, focus, class: className, subclass }) => ({ name, focus, class: className, subclass }));
   const challenge = challengeContext(input.challengeLevel);
-
-  const response = await fetch(`${baseUrl}/api/generate`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      model,
-      stream: false,
-      format: "json",
-      prompt: `Analyze this Life RPG update as strict JSON:
+  const bodyPrompt = `Analyze this Life RPG update as strict JSON:
 {
   "summary":"short",
   "questUpdates":[{"questId":1,"outcome":"completed|partial|failed|delete","note":"short"}],
@@ -595,14 +667,44 @@ async function askOllamaForLifeUpdate(input) {
 Use partial when some work happened. Use failed only when the user clearly avoided or missed the quest. Do not be harsh.
 Use only these faction contexts when adding quests: ${JSON.stringify(factionContext)}
 Challenge calibration for new quests: ${challenge.label} (${challenge.standard}). ${challenge.instruction}
-Input: ${JSON.stringify(input)}`
-    }),
-    signal: AbortSignal.timeout(8000)
-  });
+Input: ${JSON.stringify(input)}`;
 
-  if (!response.ok) return null;
-  const data = await response.json();
-  return JSON.parse(data.response);
+  const request = async () => {
+    if (process.env.OLLAMA_ENABLED !== "true") return null;
+    const response = await fetch(`${baseUrl}/api/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model,
+        stream: false,
+        format: "json",
+        prompt: bodyPrompt
+      }),
+      signal: AbortSignal.timeout(8000)
+    });
+
+    if (!response.ok) return null;
+    const data = await response.json();
+    return data.response;
+  };
+
+  const raw = await request().catch(() => null);
+  if (raw) {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      return null;
+    }
+  }
+
+  const geminiRaw = await askGemini(bodyPrompt);
+  if (!geminiRaw) return null;
+
+  try {
+    return JSON.parse(geminiRaw);
+  } catch {
+    return null;
+  }
 }
 
 export async function analyzeLifeUpdate(input) {
